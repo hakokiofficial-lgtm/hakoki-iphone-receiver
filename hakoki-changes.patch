@@ -1,0 +1,214 @@
+diff -ruN '--exclude=.git' uxplay/lib/CMakeLists.txt uxplay-hakoki/lib/CMakeLists.txt
+--- uxplay/lib/CMakeLists.txt	2026-12-16 03:34:10.005768000 +0800
++++ uxplay-hakoki/lib/CMakeLists.txt	2026-12-16 22:46:47.459533700 +0800
+@@ -74,7 +74,7 @@
+ 			 fairplay_v2
+                          dnssd
+                          llhttp
+-                         wsock32
++                         
+ 			 iphlpapi
+                          ws2_32 )
+ else()
+diff -ruN '--exclude=.git' uxplay/lib/mdnsd/mdnsd.c uxplay-hakoki/lib/mdnsd/mdnsd.c
+--- uxplay/lib/mdnsd/mdnsd.c	2026-12-16 03:34:10.014767600 +0800
++++ uxplay-hakoki/lib/mdnsd/mdnsd.c	2026-12-16 22:46:47.464534200 +0800
+@@ -349,6 +349,9 @@
+ {
+     uint32_t addr = 0;
+ #ifdef _WIN32
++    /* Modified by HAKOKI: use the selected local adapter on multi-homed Windows. */
++    const char *requested = getenv("HAKOKI_AIRPLAY_IPV4");
++    if (requested && inet_pton(AF_INET, requested, &addr)==1) return addr;
+     ULONG buflen = 15000;
+     PIP_ADAPTER_ADDRESSES pAddresses = NULL;
+     DWORD dwRetVal = 0;
+@@ -480,8 +483,9 @@
+ {
+     int fd;
+     int one = 1;
+-    unsigned char ttl = 255;
+-    unsigned char loop = 1;
++    /* Windows multicast options require DWORD values. */
++    DWORD ttl = 255;
++    DWORD loop = 1;
+     struct sockaddr_in addr;
+     struct ip_mreq mreq;
+ 
+@@ -514,6 +518,9 @@
+         return -error;
+     }
+ 
++    if (iface_addr) {
++        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&iface_addr, sizeof(iface_addr));
++    }
+     memset(&mreq, 0, sizeof(mreq));
+     inet_pton(AF_INET, MDNS_ADDR4, &mreq.imr_multiaddr);
+     mreq.imr_interface.s_addr = iface_addr ? iface_addr : htonl(INADDR_ANY);
+@@ -721,8 +728,20 @@
+         inet_pton(AF_INET, MDNS_ADDR4, &addr.sin_addr);
+     }
+ 
+-    sendto(mdnsd->sock_fd4, (const char *) packet->bytes, (int) packet->length, 0,
++    if (!to && getenv("HAKOKI_DIAG")) {
++        struct in_addr outif;
++        int n = sizeof(outif);
++        int rc = getsockopt(mdnsd->sock_fd4, IPPROTO_IP, IP_MULTICAST_IF, (char *)&outif, &n);
++        fprintf(stderr, "HAKOKI_MDNS iface=%08x target=%08x size=%d rc=%d\n", (int)outif.s_addr, (int)addr.sin_addr.s_addr, (int)packet->length,rc);
++    }
++    int written = sendto(mdnsd->sock_fd4, (const char *) packet->bytes, (int) packet->length, 0,
+            (struct sockaddr *) &addr, sizeof(addr));
++    if (!to && mdnsd->airplay.registered && getenv("HAKOKI_DIAG")) {
++        char local[INET_ADDRSTRLEN] = {0};
++        inet_ntop(AF_INET, &mdnsd->ipv4_addr, local, sizeof(local));
++        fprintf(stderr, "HAKOKI_MDNS %s %d %d\n", local, written, written < 0 ? WSAGetLastError() : 0);
++        fflush(stderr);
++    }
+ }
+ 
+ static void mdns_send_packet6(mdnsd_t *mdnsd, const mdns_packet_t *packet,
+diff -ruN '--exclude=.git' uxplay/renderers/video_renderer.c uxplay-hakoki/renderers/video_renderer.c
+--- uxplay/renderers/video_renderer.c	2026-12-16 03:34:10.024767700 +0800
++++ uxplay-hakoki/renderers/video_renderer.c	2026-12-16 22:46:47.469535300 +0800
+@@ -24,6 +24,7 @@
+ #include <gst/app/gstappsrc.h>
+ #include "video_renderer.h"
+ #include <gst/video/videooverlay.h>
++#include "viewer_sink.h"
+ 
+ static uintptr_t external_window_handle = 0;
+ 
+@@ -437,6 +438,7 @@
+                 g_clear_error (&error);
+             }
+             g_assert (renderer_type[i]->pipeline);
++            if (getenv("HAKOKI_VIEW")) hk_attach(renderer_type[i]->pipeline);
+             GstClock *clock = gst_system_clock_obtain();
+             g_object_set(clock, "clock-type", GST_CLOCK_TYPE_REALTIME, NULL);
+             gst_pipeline_use_clock(GST_PIPELINE_CAST(renderer_type[i]->pipeline), clock);
+@@ -1238,3 +1240,5 @@
+     gst_object_unref(factory);
+     return true;
+ }
++
++void hakoki_view_end(void) { hk_clear(); }
+diff -ruN '--exclude=.git' uxplay/renderers/viewer_sink.h uxplay-hakoki/renderers/viewer_sink.h
+--- uxplay/renderers/viewer_sink.h	1970-01-01 08:00:00.000000000 +0800
++++ uxplay-hakoki/renderers/viewer_sink.h	2026-12-16 22:46:47.464534200 +0800
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ * HAKOKI, 2026-12-16. Local, CPU-only display for the modified UxPlay build.
++ * 64-byte header: latest slot (1..3), pinned slot, frame count, reserved,
++ * then width and height per slot. No socket, recording or GPU presentation. */
++#include <windows.h>
++#include <stdio.h>
++#include <gst/video/video.h>
++#define HK_SLOT (4096u*2160u*4u)
++static HANDLE hk_file, hk_ready;
++static volatile LONG *hk_head;
++static GMutex hk_writer;
++static gboolean hk_open(void) {
++    if (hk_head) return TRUE;
++    const char *name = getenv("HAKOKI_VIEW");
++    if (!name || !*name) return FALSE;
++    char *wake = g_strconcat(name, "-frame", NULL);
++    hk_ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, wake);
++    g_free(wake);
++    if (!hk_ready) return FALSE;
++    hk_file = OpenFileMappingA(FILE_MAP_WRITE, FALSE, name);
++    if (hk_file) hk_head = MapViewOfFile(hk_file, FILE_MAP_WRITE, 0,0,64+3*HK_SLOT);
++    if (hk_head) return TRUE;
++    if (hk_file) CloseHandle(hk_file);
++    CloseHandle(hk_ready);
++    return FALSE;
++}
++static void hk_frame(GstElement *sink, GstBuffer *buf, GstPad *pad, gpointer arg) {
++    GstCaps *caps = gst_pad_get_current_caps(pad);
++    if (!caps) return;
++    GstVideoInfo info;
++    gboolean ok = gst_video_info_from_caps(&info, caps);
++    gst_caps_unref(caps);
++    if (!ok || GST_VIDEO_INFO_FORMAT(&info)!=GST_VIDEO_FORMAT_BGRx ||
++        info.width<=0 || info.height<=0 || info.width>4096 || info.height>4096 ||
++        (guint64)info.width*info.height*4>HK_SLOT) return;
++    GstVideoFrame f;
++    if (!gst_video_frame_map(&f,&info,buf,GST_MAP_READ)) return;
++    g_mutex_lock(&hk_writer);
++    if (hk_open()) {
++        LONG last=InterlockedCompareExchange(hk_head,0,0);
++        LONG pinned=InterlockedCompareExchange(hk_head+1,0,0);
++        LONG n=1;
++        while (n==last || n==pinned) ++n;
++        unsigned char *dst=(unsigned char*)hk_head+64+(n-1)*HK_SLOT;
++        const unsigned char *src=GST_VIDEO_FRAME_PLANE_DATA(&f,0);
++        int pitch=GST_VIDEO_FRAME_PLANE_STRIDE(&f,0);
++        int row=info.width*4;
++        if (pitch==row) memcpy(dst,src,row*info.height);
++        else for (int y=0;y<info.height;y++) memcpy(dst+y*row,src+y*pitch,row);
++        hk_head[4+2*n]=info.width;
++        hk_head[5+2*n]=info.height;
++        InterlockedExchange(hk_head,n);
++        InterlockedIncrement(hk_head+2);
++        SetEvent(hk_ready);
++    }
++    g_mutex_unlock(&hk_writer);
++    gst_video_frame_unmap(&f);
++}
++static void hk_attach(GstElement *pipeline) {
++    GstElement *sink=gst_bin_get_by_name(GST_BIN(pipeline),"fakesink_h264");
++    if (!sink) sink=gst_bin_get_by_name(GST_BIN(pipeline),"fakesink_h265");
++    if (!sink) return;
++    g_object_set(sink,"signal-handoffs",TRUE,"enable-last-sample",FALSE,NULL);
++    g_signal_connect(sink,"handoff",G_CALLBACK(hk_frame),NULL);
++    gst_object_unref(sink);
++    if (getenv("HAKOKI_DIAG")) {
++        fprintf(stderr,"HAKOKI_VIEW ATTACHED\n");
++        fflush(stderr);
++    }
++}
++static void hk_clear(void) {
++    g_mutex_lock(&hk_writer);
++    if (hk_head) {
++        InterlockedExchange(hk_head,0);
++        InterlockedIncrement(hk_head+2);
++        SetEvent(hk_ready);
++    }
++    g_mutex_unlock(&hk_writer);
++}
+diff -ruN '--exclude=.git' uxplay/uxplay.cpp uxplay-hakoki/uxplay.cpp
+--- uxplay/uxplay.cpp	2026-12-16 03:34:10.025767300 +0800
++++ uxplay-hakoki/uxplay.cpp	2026-12-16 22:46:47.479535500 +0800
+@@ -684,6 +684,18 @@
+ }
+ 
+ static gboolean reset_callback(gpointer loop) {
++#ifdef _WIN32
++    static HANDLE finish = NULL;
++    const char *key = getenv("HAKOKI_STOP");
++    if (key && !finish) finish = OpenEventA(SYNCHRONIZE, FALSE, key);
++    if (finish && WaitForSingleObject(finish, 0) == WAIT_OBJECT_0) {
++        relaunch_video = false;
++        reset_loop = false;
++        g_main_loop_quit((GMainLoop *) loop);
++        return TRUE;
++    }
++#endif
++
+     if (reset_loop) {
+         g_main_loop_quit((GMainLoop *) loop);
+     }
+@@ -2756,12 +2768,14 @@
+     //video_renderer_update_background(1);
+ }
+ 
++extern "C" void hakoki_view_end(void);
+ extern "C" void conn_destroy (void *cls) {
+     //video_renderer_update_background(-1);
+     open_connections--;
+     LOGD("Open connections: %i", open_connections);
+     if (open_connections == 0) {
+         remote_clock_offset = 0;
++        hakoki_view_end();
+         if (use_audio) {
+             audio_renderer_stop();
+         }
